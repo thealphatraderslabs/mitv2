@@ -2122,10 +2122,15 @@ function buildContext(candles, derivs) {
 
 // ── STEP 2: DETECT STRUCTURE TYPE ─────────────────────────────
 // Rules:
-//   strong directional move → 'trend'
+//   strong directional move → 'trend_up' or 'trend_down'
 //   low volatility + sideways → 'range'
 //   shift / instability → 'transition'
 //   unclear → { valid: false }
+//
+// NOTE: Returns 'trend_up' or 'trend_down' (not generic 'trend') so that
+// validateSetup can enforce strict directional conflict rules:
+//   trend_down + long setup → REJECT
+//   trend_up + short setup  → REJECT
 function detectStructureType(ctx) {
   const { isExpanding, isCompressing, trendingUp, trendingDown, er, tqi,
     recentBOS_up, recentBOS_down, recentCHOCH_up, recentCHOCH_down,
@@ -2134,16 +2139,24 @@ function detectStructureType(ctx) {
   const hasBOS  = recentBOS_up || recentBOS_down;
   const hasCHoCH= recentCHOCH_up || recentCHOCH_down;
 
-  // Strong directional move = TREND
-  if ((trendingUp || trendingDown) && (er > 0.40 || tqi > 0.50) && !isExpanding) {
-    return { type: 'trend', valid: true,
-      detail: trendingUp ? 'Bullish HH/HL sequence' : 'Bearish LL/LH sequence' };
+  // Strong directional move = TREND (directional subtype preserved)
+  if (trendingUp && (er > 0.40 || tqi > 0.50) && !isExpanding) {
+    return { type: 'trend_up', valid: true,
+      detail: 'Bullish HH/HL sequence' };
+  }
+  if (trendingDown && (er > 0.40 || tqi > 0.50) && !isExpanding) {
+    return { type: 'trend_down', valid: true,
+      detail: 'Bearish LL/LH sequence' };
   }
 
-  // Volatility expansion with directional structure = EXPANSION (subtype of trend)
-  if (isExpanding && (trendingUp || trendingDown)) {
-    return { type: 'trend', valid: true,
-      detail: 'Expansion — ATR expanding into trend' };
+  // Volatility expansion with directional structure = EXPANSION (subtype of trend, directional)
+  if (isExpanding && trendingUp) {
+    return { type: 'trend_up', valid: true,
+      detail: 'Expansion — ATR expanding into bullish trend' };
+  }
+  if (isExpanding && trendingDown) {
+    return { type: 'trend_down', valid: true,
+      detail: 'Expansion — ATR expanding into bearish trend' };
   }
 
   // BOS/CHoCH without full expansion = TRANSITION
@@ -2172,69 +2185,87 @@ function detectStructureType(ctx) {
 
 // ── STEP 3: DETECT SETUP ──────────────────────────────────────
 // Rules:
-//   trend + compression → continuation
-//   range + expansion   → breakout
-//   transition + CHoCH  → reversal
-//   no clean setup      → { valid: false }
+//   trend_up/_down + compression → continuation
+//   range + expansion            → breakout
+//   transition + CHoCH           → reversal
+//   no clean setup               → { valid: false }
+//
+// Direction is derived from structureType.type ('trend_up' vs 'trend_down')
+// and stored as setup.direction for use by validateSetup.
 function detectSetup(ctx, structureType) {
-  if (!structureType.valid) return { type: 'none', valid: false, detail: 'No structure' };
+  if (!structureType.valid) return { type: 'none', direction: 'none', valid: false, detail: 'No structure' };
 
   const { isCompressing, isExpanding, recentCHOCH_up, recentCHOCH_down,
     recentBOS_up, recentBOS_down, compressionScore, isBull, isBear, bias } = ctx;
 
   const st = structureType.type;
+  // Derive setup direction from structure type
+  const direction = st === 'trend_up' ? 'long' : st === 'trend_down' ? 'short' : 'neutral';
 
   // Trend + compression = continuation setup (strong gate)
-  if (st === 'trend' && isCompressing) {
-    return { type: 'continuation', valid: true,
+  if ((st === 'trend_up' || st === 'trend_down') && isCompressing) {
+    return { type: 'continuation', direction, valid: true,
       detail: 'Trend with compression — continuation setup forming' };
   }
 
   // Trend without active compression — only valid if meaningful compression present
   // compressionScore > 35 (not 20) prevents near-every trend from qualifying
-  if (st === 'trend' && compressionScore > 35) {
-    return { type: 'continuation', valid: true,
+  if ((st === 'trend_up' || st === 'trend_down') && compressionScore > 35) {
+    return { type: 'continuation', direction, valid: true,
       detail: 'Trend continuation — moderate compression present' };
   }
 
   // Trend with no compression AND no pullback signal → insufficient confluence
-  if (st === 'trend') {
-    return { type: 'none', valid: false,
+  if (st === 'trend_up' || st === 'trend_down') {
+    return { type: 'none', direction: 'none', valid: false,
       detail: 'Trend without compression — no clean entry confluence' };
   }
 
   // Range + expansion = breakout
   if (st === 'range' && isExpanding) {
-    return { type: 'breakout', valid: true,
+    return { type: 'breakout', direction: 'neutral', valid: true,
       detail: 'Range with expanding ATR — breakout setup' };
   }
 
   // Range with high compression building = pre-breakout
   if (st === 'range' && compressionScore > 55) {
-    return { type: 'breakout', valid: true,
+    return { type: 'breakout', direction: 'neutral', valid: true,
       detail: 'High compression in range — imminent breakout potential' };
   }
 
   // Transition + CHoCH = reversal
   if (st === 'transition' && (recentCHOCH_up || recentCHOCH_down)) {
-    return { type: 'reversal', valid: true,
+    const revDir = recentCHOCH_up ? 'long' : 'short';
+    return { type: 'reversal', direction: revDir, valid: true,
       detail: 'CHoCH confirmed — reversal setup active' };
   }
 
   // Transition with BOS = continuation bias shift
   if (st === 'transition' && (recentBOS_up || recentBOS_down)) {
-    return { type: 'continuation', valid: true,
+    const bosDir = recentBOS_up ? 'long' : 'short';
+    return { type: 'continuation', direction: bosDir, valid: true,
       detail: 'BOS in transition — direction shift, continuation bias' };
   }
 
   // No clean setup found
-  return { type: 'none', valid: false, detail: 'No clean setup pattern — insufficient confluence' };
+  return { type: 'none', direction: 'none', valid: false, detail: 'No clean setup pattern — insufficient confluence' };
 }
 
 // ── STEP 4: VALIDATE SETUP ────────────────────────────────────
 // CRITICAL — Binary gate. Returns { valid: bool, reason: string }.
-// If valid === false → scoreSymbol returns null → scanner skips immediately.
+// If valid === false → analyzeCoin returns null → scanner skips immediately.
 // NO scoring is allowed after a false return.
+//
+// Rejection rules (ANY of these → reject):
+//  0. structure.valid === false
+//  1. setup.valid === false
+//  2. structure.type === 'trend_down' AND setup.direction === 'long'   (CONTRA-TREND LONG)
+//  3. structure.type === 'trend_up'   AND setup.direction === 'short'  (CONTRA-TREND SHORT)
+//  4. context.volatility low (ER < 0.12 or dead market)
+//  5. trendStrength weak AND setup is continuation
+//  6. price in premium zone AND bullish setup AND no pullback
+//  7. price in discount zone AND bearish setup AND no pullback
+//  8. expanding market + late entry + wrong SuperTrend direction
 function validateSetup(ctx, structureType, setup) {
   // Rule 0: Structure must be valid (covers choppy, unknown, etc.)
   if (!structureType.valid)
@@ -2248,20 +2279,27 @@ function validateSetup(ctx, structureType, setup) {
     inPremium, inDiscount, er, tqi, compressionScore, swingPos,
     isExpanding, hasFreshPullback, trendStrength, trendingUp, trendingDown } = ctx;
 
-  // Rule 2: Trend direction conflict — bearish structure + bullish intent → reject
-  // Covers: SuperTrend bearish AND bullish bias (not just BOS conflict)
+  // Rule 2: CONTRA-TREND LONG — structure trending down, setup is long → REJECT
+  // This is the strictest directional gate: trend_down + long = fighting the trend
+  if (structureType.type === 'trend_down' && setup.direction === 'long')
+    return { valid: false, reason: 'CONTRA_TREND_LONG_IN_DOWNTREND' };
+
+  // Rule 3: CONTRA-TREND SHORT — structure trending up, setup is short → REJECT
+  if (structureType.type === 'trend_up' && setup.direction === 'short')
+    return { valid: false, reason: 'CONTRA_TREND_SHORT_IN_UPTREND' };
+
+  // Rules 2b/3b: Secondary directional conflict (BOS confirmation layer)
+  // Catches cases where structureType is 'transition' but BOS opposes bias
   if (isBull && recentBOS_down)
     return { valid: false, reason: 'BULL_BIAS_BEAR_BOS' };
   if (isBull && stTrend === -1 && trendingDown)
     return { valid: false, reason: 'BULL_BIAS_BEAR_TREND' };
-
-  // Rule 3: Trend direction conflict — bullish structure + bearish intent → reject
   if (isBear && recentBOS_up)
     return { valid: false, reason: 'BEAR_BIAS_BULL_BOS' };
   if (isBear && stTrend === 1 && trendingUp)
     return { valid: false, reason: 'BEAR_BIAS_BULL_TREND' };
 
-  // Rule 4: Weak trend — no directional conviction → reject
+  // Rule 4: Weak trend — no directional conviction → reject continuation setups
   // tqi < 0.30 = very weak momentum, trendStrength = 'weak'
   if (trendStrength === 'weak' && setup.type === 'continuation')
     return { valid: false, reason: 'WEAK_TREND_NO_CONTINUATION' };
@@ -2437,9 +2475,12 @@ function buildOutput(ctx, structureType, setup, entryQuality, validation, score)
   else                  { tier = 'IGNORE';         tierColor = 'var(--muted)'; }
 
   // Classification label
+  // NOTE: entryQuality.quality is never 'LATE' here — LATE entries are rejected
+  // in analyzeCoin before buildOutput is ever called. The LATE CONTINUATION branch
+  // is intentionally removed to keep the code consistent with the pipeline rules.
   let classification = 'WATCH LIST', classType = 'neutral';
   if (setup.type === 'breakout')     { classification = 'BREAKOUT BUILDUP';  classType = 'breakout'; }
-  if (setup.type === 'continuation') { classification = entryQuality.quality === 'LATE' ? 'LATE CONTINUATION' : 'TREND CONTINUATION'; classType = entryQuality.quality === 'LATE' ? 'neutral' : 'trend'; }
+  if (setup.type === 'continuation') { classification = 'TREND CONTINUATION'; classType = 'trend'; }
   if (setup.type === 'reversal')     { classification = 'REVERSAL SETUP';    classType = 'squeeze'; }
   // Squeeze override when derivatives are extreme
   const derivExtreme = Math.abs(funding) > 0.08 || lsRatio > 1.5 || lsRatio < 0.65;
@@ -2455,10 +2496,10 @@ function buildOutput(ctx, structureType, setup, entryQuality, validation, score)
     : (ctx.recentCHOCH_up ? 'CHoCH up' : ctx.recentCHOCH_down ? 'CHoCH down' : 'no recent structure break');
 
   // -- Current condition --
+  // NOTE: entryQuality.quality is guaranteed to be 'EARLY' or 'MID' here.
+  // 'LATE' entries are rejected before buildOutput is reached.
   const qualityTxt = entryQuality.quality === 'EARLY'
     ? (hasFreshPullback ? `early-stage discount with active pullback (${distPct}% of swing)` : `early-stage entry in ${entryQuality.zone} (${distPct}% of swing)`)
-    : entryQuality.quality === 'LATE'
-    ? `extended entry in ${entryQuality.zone} — poor R:R (${distPct}% of swing)`
     : `mid-range position at ${distPct}% of swing`;
 
   const conditionTxt = isCompressing ? 'compressing near ' + (isBull ? 'support' : isBear ? 'resistance' : 'key level')
@@ -2488,9 +2529,10 @@ function buildOutput(ctx, structureType, setup, entryQuality, validation, score)
   const explanation = `After ${prevStructTxt}, price is ${conditionTxt} with ${qualityTxt}. ${expectedTxt}${fundTxt}`.trim().replace(/\s+/g, ' ');
 
   // Tags
+  // NOTE: entryQuality.quality is guaranteed 'EARLY' or 'MID' — LATE is rejected upstream
   const tags = [];
   tags.push({ label: isBull ? 'BULL BIAS' : isBear ? 'BEAR BIAS' : 'NEUTRAL', type: isBull ? 'bias-bull' : isBear ? 'bias-bear' : 'neutral' });
-  tags.push({ label: entryQuality.quality === 'EARLY' ? (hasFreshPullback ? 'EARLY + PB' : 'EARLY ENTRY') : entryQuality.quality === 'LATE' ? 'LATE / EXTENDED' : 'MID RANGE', type: entryQuality.quality === 'EARLY' ? 'trend' : entryQuality.quality === 'LATE' ? 'squeeze' : 'neutral' });
+  tags.push({ label: entryQuality.quality === 'EARLY' ? (hasFreshPullback ? 'EARLY + PB' : 'EARLY ENTRY') : 'MID RANGE', type: entryQuality.quality === 'EARLY' ? 'trend' : 'neutral' });
   tags.push({ label: setup.type.toUpperCase(), type: setup.type === 'breakout' ? 'breakout' : setup.type === 'continuation' ? 'trend' : 'squeeze' });
   if (compressionScore > 55) tags.push({ label: 'HIGH COMPRESSION', type: 'compression' });
   if (nearFVG.length > 0) tags.push({ label: nearFVG.length + ' FVG', type: 'liquidity' });
@@ -2543,18 +2585,25 @@ function buildOutput(ctx, structureType, setup, entryQuality, validation, score)
 // The scanner loop MUST call analyzeCoin and check for null.
 //
 // HARD RULE: If decision.valid === false → return null IMMEDIATELY.
+// HARD RULE: LATE entry → return null (rejected at source, not just penalized).
+// HARD RULE: score < 65 → return null.
 // NO scoring is allowed after a null return.
 // NO caller should ever see a partial result for a rejected coin.
 //
 // Order: buildContext → detectStructureType → detectSetup →
-//        validateSetup [NULL GATE] → calculateEntryQuality →
+//        validateSetup [NULL GATE] → calculateEntryQuality [NULL GATE on LATE] →
 //        calculateScore → buildOutput
+//
+// For diagnostics the function also stores the last rejection reason
+// on _analyzeCoin_lastRejectReason (module-level, reset per call).
 function analyzeCoin(candles, derivs) {
+  analyzeCoin._lastRejectReason = null; // reset each call
+
   // STEP 1 — Build full context from past candles + derivatives
   const ctx = buildContext(candles, derivs);
   ctx.candles = candles; // attach for buildOutput → detectMarketState
 
-  // STEP 2 — Classify structure: trend / range / transition / invalid
+  // STEP 2 — Classify structure: trend_up / trend_down / range / transition / invalid
   const structure = detectStructureType(ctx);
 
   // STEP 3 — Classify setup: continuation / breakout / reversal / invalid
@@ -2562,22 +2611,39 @@ function analyzeCoin(candles, derivs) {
 
   // STEP 4 — VALIDATE: binary gate. false → null → caller skips entirely.
   const decision = validateSetup(ctx, structure, setup);
-  if (!decision.valid) return null; // ← HARD STOP. No scoring. No UI. Nothing.
+  if (!decision.valid) {
+    analyzeCoin._lastRejectReason = decision.reason;
+    return null; // ← HARD STOP. No scoring. No UI. Nothing.
+  }
 
   // STEP 5 — Entry quality (EARLY/MID/LATE) with bias-aware position
   const entryQuality = calculateEntryQuality(ctx);
 
-  // STEP 6 — Score. Only reaches here if decision.valid === true.
+  // STEP 5b — LATE entry enforcement: LATE entries are rejected outright.
+  // This prevents extended/overextended positions from reaching the ranked list.
+  // Rationale: a LATE entry with poor R:R should NEVER appear in results — even
+  // with a 0.5× score penalty it could still clear 65 on a high-scoring setup.
+  // Rejecting here is cleaner and prevents false positives.
+  if (entryQuality.quality === 'LATE') {
+    analyzeCoin._lastRejectReason = 'LATE_ENTRY_REJECTED';
+    return null; // ← HARD STOP. Extended entries are not ranked.
+  }
+
+  // STEP 6 — Score. Only reaches here if decision.valid === true AND entry is not LATE.
   //           Derivatives are internally gated on real structure confirmation.
   const score = calculateScore(ctx, structure, setup, entryQuality, decision);
 
   // STEP 7 — Score threshold: below 65 = IGNORE tier → return null
   //           Done here, not in the loop, so the logic is centralised.
-  if (score < 65) return null;
+  if (score < 65) {
+    analyzeCoin._lastRejectReason = 'SCORE_BELOW_THRESHOLD';
+    return null;
+  }
 
   // STEP 8 — Build the output object for UI rendering
   return buildOutput(ctx, structure, setup, entryQuality, decision, score);
 }
+analyzeCoin._lastRejectReason = null; // initialise
 
 // scoreSymbol kept as an alias so any legacy call sites don't crash.
 // All new calls MUST use analyzeCoin.
@@ -3811,7 +3877,7 @@ async function runMarketScan() {
 
     const scanResults=[];
     let failed=0, rejected=0;
-    // Rejection tally for pipeline report
+    // Rejection tally — tracks why each coin was rejected (from analyzeCoin._lastRejectReason)
     const rejectTally = {};
     // Reason code tally (liquidity quality breakdown)
     const reasonTally = { VALID_SETUP:0, SWEEP_NO_BOS:0, INDUCEMENT_ONLY:0, STRUCTURE_NO_LIQUIDITY:0, NO_STRUCTURE:0 };
@@ -3829,6 +3895,7 @@ async function runMarketScan() {
         //   • setup is invalid (no confluence)
         //   • validateSetup fails any rule (direction conflict,
         //     weak trend, low volatility, premium no pullback…)
+        //   • entry is LATE (rejected outright — not just penalized)
         //   • score < 65 (IGNORE tier)
         //
         // null → skip immediately. DO NOT score. DO NOT rank.
@@ -3839,8 +3906,9 @@ async function runMarketScan() {
         // HARD GATE — null means the pipeline rejected this coin
         if (result === null) {
           rejected++;
-          // We can't know the exact reason from null — tally generically
-          rejectTally['PIPELINE_REJECT'] = (rejectTally['PIPELINE_REJECT'] || 0) + 1;
+          // Capture the specific rejection reason for pipeline diagnostics
+          const reason = analyzeCoin._lastRejectReason || 'PIPELINE_REJECT';
+          rejectTally[reason] = (rejectTally[reason] || 0) + 1;
           return;
         }
 
@@ -3893,6 +3961,15 @@ async function runMarketScan() {
          <span style="color:var(--muted)">${failed} fetch fail</span> ·
          <span style="color:var(--green)">${scanResults.length} passed</span>
          — pipeline enforced: structure → setup → validate → entry → score
+       </div>
+       <div style="margin-top:4px;font-size:8px;color:var(--muted);letter-spacing:0.06em">
+         REJECTION BREAKDOWN ·
+         <span style="color:var(--red)">${(rejectTally['INVALID_STRUCTURE']||0)+(rejectTally['NO_CLEAN_SETUP']||0)} NO STRUCT/SETUP</span> ·
+         <span style="color:var(--orange)">${(rejectTally['CONTRA_TREND_LONG_IN_DOWNTREND']||0)+(rejectTally['CONTRA_TREND_SHORT_IN_UPTREND']||0)+(rejectTally['BULL_BIAS_BEAR_BOS']||0)+(rejectTally['BEAR_BIAS_BULL_BOS']||0)+(rejectTally['BULL_BIAS_BEAR_TREND']||0)+(rejectTally['BEAR_BIAS_BULL_TREND']||0)} CONTRA-TREND</span> ·
+         <span style="color:var(--gold)">${rejectTally['LATE_ENTRY_REJECTED']||0} LATE ENTRY</span> ·
+         <span style="color:var(--muted)">${(rejectTally['NO_VOLATILITY']||0)+(rejectTally['DEAD_MARKET']||0)} LOW VOL</span> ·
+         <span style="color:var(--muted)">${(rejectTally['BULL_IN_PREMIUM_NO_PULLBACK']||0)+(rejectTally['BEAR_IN_DISCOUNT_NO_PULLBACK']||0)} PREMIUM/DISCOUNT</span> ·
+         <span style="color:var(--muted)">${rejectTally['SCORE_BELOW_THRESHOLD']||0} LOW SCORE</span>
        </div>
        <div style="margin-top:4px;font-size:8px;color:var(--muted);letter-spacing:0.06em">
          LIQUIDITY BREAKDOWN ·
