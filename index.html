@@ -2158,13 +2158,15 @@ function detectStructureType(ctx) {
       detail: 'Compression — price coiling, breakout pending' };
   }
 
-  // Mixed signals — still classifiable as range if quiet
+  // Mixed signals — low ER + low TQI = no tradeable structure. REJECT.
+  // A choppy market with no trend, no compression, no BOS/CHoCH has zero edge.
+  // Do NOT let this through to setup detection.
   if (er < 0.25 && tqi < 0.40) {
-    return { type: 'range', valid: true,
-      detail: 'Choppy / indecisive — low ER and TQI' };
+    return { type: 'choppy', valid: false,
+      detail: 'Choppy / indecisive — ER and TQI both below threshold, no edge' };
   }
 
-  // Structure unclear — do not proceed
+  // Structure unclear — reject
   return { type: 'unknown', valid: false, detail: 'No clear structure — mixed signals' };
 }
 
@@ -2182,16 +2184,23 @@ function detectSetup(ctx, structureType) {
 
   const st = structureType.type;
 
-  // Trend + compression = continuation setup
+  // Trend + compression = continuation setup (strong gate)
   if (st === 'trend' && isCompressing) {
     return { type: 'continuation', valid: true,
       detail: 'Trend with compression — continuation setup forming' };
   }
 
-  // Trend without compression — still valid continuation if bias aligned
-  if (st === 'trend' && compressionScore > 20) {
+  // Trend without active compression — only valid if meaningful compression present
+  // compressionScore > 35 (not 20) prevents near-every trend from qualifying
+  if (st === 'trend' && compressionScore > 35) {
     return { type: 'continuation', valid: true,
-      detail: 'Trend continuation — moderate compression or consolidation' };
+      detail: 'Trend continuation — moderate compression present' };
+  }
+
+  // Trend with no compression AND no pullback signal → insufficient confluence
+  if (st === 'trend') {
+    return { type: 'none', valid: false,
+      detail: 'Trend without compression — no clean entry confluence' };
   }
 
   // Range + expansion = breakout
@@ -2223,11 +2232,11 @@ function detectSetup(ctx, structureType) {
 }
 
 // ── STEP 4: VALIDATE SETUP ────────────────────────────────────
-// CRITICAL — This MUST REJECT coins before scoring.
-// Any failed condition returns { valid: false, reason }.
-// Only valid setups proceed to calculateScore.
+// CRITICAL — Binary gate. Returns { valid: bool, reason: string }.
+// If valid === false → scoreSymbol returns null → scanner skips immediately.
+// NO scoring is allowed after a false return.
 function validateSetup(ctx, structureType, setup) {
-  // Rule 0: Structure must be valid
+  // Rule 0: Structure must be valid (covers choppy, unknown, etc.)
   if (!structureType.valid)
     return { valid: false, reason: 'INVALID_STRUCTURE' };
 
@@ -2236,33 +2245,47 @@ function validateSetup(ctx, structureType, setup) {
     return { valid: false, reason: 'NO_CLEAN_SETUP' };
 
   const { bias, isBull, isBear, stTrend, recentBOS_up, recentBOS_down,
-    inPremium, inDiscount, er, compressionScore, swingPos,
-    isExpanding, liqData } = ctx;
+    inPremium, inDiscount, er, tqi, compressionScore, swingPos,
+    isExpanding, hasFreshPullback, trendStrength, trendingUp, trendingDown } = ctx;
 
-  // Rule 2: Trend down + bullish setup → reject
+  // Rule 2: Trend direction conflict — bearish structure + bullish intent → reject
+  // Covers: SuperTrend bearish AND bullish bias (not just BOS conflict)
   if (isBull && recentBOS_down)
     return { valid: false, reason: 'BULL_BIAS_BEAR_BOS' };
+  if (isBull && stTrend === -1 && trendingDown)
+    return { valid: false, reason: 'BULL_BIAS_BEAR_TREND' };
 
-  // Rule 3: Trend up + bearish setup → reject
+  // Rule 3: Trend direction conflict — bullish structure + bearish intent → reject
   if (isBear && recentBOS_up)
     return { valid: false, reason: 'BEAR_BIAS_BULL_BOS' };
+  if (isBear && stTrend === 1 && trendingUp)
+    return { valid: false, reason: 'BEAR_BIAS_BULL_TREND' };
 
-  // Rule 4: Price in premium AND bullish setup AND no pullback → reject
-  if (isBull && inPremium && !ctx.hasFreshPullback && setup.type !== 'reversal')
+  // Rule 4: Weak trend — no directional conviction → reject
+  // tqi < 0.30 = very weak momentum, trendStrength = 'weak'
+  if (trendStrength === 'weak' && setup.type === 'continuation')
+    return { valid: false, reason: 'WEAK_TREND_NO_CONTINUATION' };
+
+  // Rule 5: Low volatility — dead market, no edge
+  // ER < 0.12 alone is sufficient (not AND condition — either is enough)
+  if (er < 0.12)
+    return { valid: false, reason: 'NO_VOLATILITY' };
+  // Also reject if compression is nonexistent AND momentum is dead
+  if (er < 0.18 && compressionScore < 15)
+    return { valid: false, reason: 'DEAD_MARKET' };
+
+  // Rule 6: Price in premium + bullish setup + no pullback → reject
+  // Exception: reversal setups are specifically looking at premium
+  if (isBull && inPremium && !hasFreshPullback && setup.type !== 'reversal')
     return { valid: false, reason: 'BULL_IN_PREMIUM_NO_PULLBACK' };
 
-  // Rule 5: Price in discount AND bearish setup AND no pullback → reject
-  if (isBear && inDiscount && !ctx.hasFreshPullback && setup.type !== 'reversal')
+  // Rule 7: Price in discount + bearish setup + no pullback → reject
+  if (isBear && inDiscount && !hasFreshPullback && setup.type !== 'reversal')
     return { valid: false, reason: 'BEAR_IN_DISCOUNT_NO_PULLBACK' };
 
-  // Rule 6: No volatility AND no momentum → reject (dead market)
-  if (er < 0.10 && compressionScore < 20)
-    return { valid: false, reason: 'NO_VOLATILITY_NO_MOMENTUM' };
-
-  // Rule 7: Expanding into late position with wrong bias → reject
+  // Rule 8: Expanding market + late entry + wrong ST direction → reject
   if (isExpanding && isBull && stTrend === -1 && swingPos > 0.70)
     return { valid: false, reason: 'LATE_BULL_IN_BEAR_EXPANSION' };
-
   if (isExpanding && isBear && stTrend === 1 && swingPos < 0.30)
     return { valid: false, reason: 'LATE_BEAR_IN_BULL_EXPANSION' };
 
@@ -2296,10 +2319,10 @@ function calculateEntryQuality(ctx) {
     else                               { quality = 'MID';  zone = 'near-extreme'; }
   }
 
-  // Multiplier
+  // Multiplier — LATE must be 0.50 (spec: "score * 0.5") to visibly affect ranking
   let multiplier;
   if (quality === 'EARLY') multiplier = hasFreshPullback ? 1.15 * 1.05 : 1.15;
-  else if (quality === 'LATE') multiplier = 0.65; // strong penalty
+  else if (quality === 'LATE') multiplier = 0.50; // hard 50% penalty — must visibly affect ranking
   else multiplier = 1.0;
 
   return { quality, zone, pos, multiplier };
@@ -2370,11 +2393,13 @@ function calculateScore(ctx, structureType, setup, entryQuality, validation) {
   // Entry quality multiplier
   base *= entryQuality.multiplier;
 
-  // -- DERIVATIVES: only applied if structure + setup valid --
-  // (validation.valid already confirmed above)
+  // -- DERIVATIVES: strictly gated --
+  // Derivatives NEVER create a valid setup. They can only confirm or weaken one.
+  // Gate: must have real structural confirmation (BOS/CHoCH event OR confirmed liq setup).
+  // NOT just "any SR level nearby" — that fires on almost every coin.
   let derivImpact = 0;
-  const hasStructureSetup = structEvents.length > 0 || nearFVG.length > 0 || nearLevels.length > 0;
-  if (hasStructureSetup) {
+  const hasRealStructConfirmation = structEvents.length > 0 || liqValidSetup;
+  if (hasRealStructConfirmation) {
     let derivAligned = 0, derivOpposing = 0;
     if (isBull) {
       if (funding < -0.01) derivAligned++;  else if (funding > 0.05) derivOpposing++;
@@ -2386,7 +2411,8 @@ function calculateScore(ctx, structureType, setup, entryQuality, validation) {
     if (Math.abs(funding) > 0.10) derivAligned++;
     const dt = derivAligned + derivOpposing || 1;
     const dn = (derivAligned - derivOpposing) / dt;
-    derivImpact = dn > 0.3 ? base * 0.20 : dn < -0.3 ? -base * 0.10 : 0;
+    // Capped at ±15% of base — derivatives are secondary, never primary
+    derivImpact = dn > 0.3 ? base * 0.15 : dn < -0.3 ? -base * 0.15 : 0;
   }
 
   return Math.min(100, Math.max(0, Math.round(base + derivImpact)));
@@ -2511,47 +2537,51 @@ function buildOutput(ctx, structureType, setup, entryQuality, validation, score)
   };
 }
 
-// ── MAIN ENTRY POINT: scoreSymbol ─────────────────────────────
-// Enforces the mandatory pipeline in strict order.
-// HARD RULE: validateSetup MUST run before calculateScore.
-// HARD RULE: Invalid setups return null — caller must handle.
-function scoreSymbol(candles, derivs) {
-  // STEP 1 — Build context from past candles
+// ── CENTRAL ANALYSIS FUNCTION: analyzeCoin ────────────────────
+// THIS is the single mandatory entry point for the pipeline.
+// It enforces strict order. Returns null if any gate fails.
+// The scanner loop MUST call analyzeCoin and check for null.
+//
+// HARD RULE: If decision.valid === false → return null IMMEDIATELY.
+// NO scoring is allowed after a null return.
+// NO caller should ever see a partial result for a rejected coin.
+//
+// Order: buildContext → detectStructureType → detectSetup →
+//        validateSetup [NULL GATE] → calculateEntryQuality →
+//        calculateScore → buildOutput
+function analyzeCoin(candles, derivs) {
+  // STEP 1 — Build full context from past candles + derivatives
   const ctx = buildContext(candles, derivs);
-  // Attach candles to ctx for downstream use
-  ctx.candles = candles;
+  ctx.candles = candles; // attach for buildOutput → detectMarketState
 
-  // STEP 2 — Detect structure type
-  const structureType = detectStructureType(ctx);
+  // STEP 2 — Classify structure: trend / range / transition / invalid
+  const structure = detectStructureType(ctx);
 
-  // STEP 3 — Detect setup
-  const setup = detectSetup(ctx, structureType);
+  // STEP 3 — Classify setup: continuation / breakout / reversal / invalid
+  const setup = detectSetup(ctx, structure);
 
-  // STEP 4 — Validate (HARD GATE — invalid → return null, caller skips)
-  const validation = validateSetup(ctx, structureType, setup);
-  if (!validation.valid) {
-    // Return a minimal stub so caller knows WHY it was rejected
-    return {
-      _rejected: true,
-      _rejectReason: validation.reason,
-      bias: ctx.bias,
-      er: ctx.er,
-      tqi: ctx.tqi,
-      funding: ctx.funding,
-      lsRatio: ctx.lsRatio,
-    };
-  }
+  // STEP 4 — VALIDATE: binary gate. false → null → caller skips entirely.
+  const decision = validateSetup(ctx, structure, setup);
+  if (!decision.valid) return null; // ← HARD STOP. No scoring. No UI. Nothing.
 
-  // STEP 5 — Entry quality
+  // STEP 5 — Entry quality (EARLY/MID/LATE) with bias-aware position
   const entryQuality = calculateEntryQuality(ctx);
 
-  // STEP 6 — Score (derivatives only because structure+setup are valid)
-  const score = calculateScore(ctx, structureType, setup, entryQuality, validation);
+  // STEP 6 — Score. Only reaches here if decision.valid === true.
+  //           Derivatives are internally gated on real structure confirmation.
+  const score = calculateScore(ctx, structure, setup, entryQuality, decision);
 
-  // STEP 7 — Build output for UI
-  const output = buildOutput(ctx, structureType, setup, entryQuality, validation, score);
-  return output;
+  // STEP 7 — Score threshold: below 65 = IGNORE tier → return null
+  //           Done here, not in the loop, so the logic is centralised.
+  if (score < 65) return null;
+
+  // STEP 8 — Build the output object for UI rendering
+  return buildOutput(ctx, structure, setup, entryQuality, decision, score);
 }
+
+// scoreSymbol kept as an alias so any legacy call sites don't crash.
+// All new calls MUST use analyzeCoin.
+const scoreSymbol = analyzeCoin;
 
 // ═══════════════════════════════════════════════════════════════
 // DATA FETCHERS — PRESERVED EXACTLY
@@ -3783,7 +3813,7 @@ async function runMarketScan() {
     let failed=0, rejected=0;
     // Rejection tally for pipeline report
     const rejectTally = {};
-    // Reason code tally for pipeline report
+    // Reason code tally (liquidity quality breakdown)
     const reasonTally = { VALID_SETUP:0, SWEEP_NO_BOS:0, INDUCEMENT_ONLY:0, STRUCTURE_NO_LIQUIDITY:0, NO_STRUCTURE:0 };
     await processWithConcurrency(afterBias, async (sym) => {
       if (_scanCancelled) return;
@@ -3792,27 +3822,25 @@ async function runMarketScan() {
         if (!candles||candles.length<60) { failed++; return; }
         const derivs = await fetchScannerDerivs(sym);
 
-        // ═══════════════════════════════════════════════
-        // MANDATORY PIPELINE — enforced here at call site
-        // Invalid coins are HARD FILTERED before scoring.
-        // They are NEVER added to results, NEVER scored,
-        // NEVER shown in ranked list or heatmap.
-        // ═══════════════════════════════════════════════
-        const result = scoreSymbol(candles, derivs);
+        // ═══════════════════════════════════════════════════════
+        // MANDATORY PIPELINE — single call to analyzeCoin.
+        // analyzeCoin returns null if:
+        //   • structure is invalid (choppy / unknown)
+        //   • setup is invalid (no confluence)
+        //   • validateSetup fails any rule (direction conflict,
+        //     weak trend, low volatility, premium no pullback…)
+        //   • score < 65 (IGNORE tier)
+        //
+        // null → skip immediately. DO NOT score. DO NOT rank.
+        // DO NOT show in ranked list or heatmap.
+        // ═══════════════════════════════════════════════════════
+        const result = analyzeCoin(candles, derivs);
 
-        // Hard filter: _rejected flag means validateSetup returned false
-        if (!result || result._rejected) {
+        // HARD GATE — null means the pipeline rejected this coin
+        if (result === null) {
           rejected++;
-          const rr = result?._rejectReason || 'UNKNOWN';
-          rejectTally[rr] = (rejectTally[rr] || 0) + 1;
-          return; // DO NOT score, DO NOT show, DO NOT rank
-        }
-
-        // Tiering: IGNORE tier (score < 65) is also excluded from results
-        // This enforces: only HIGH_PRIORITY and WATCHLIST appear
-        if (result.score < 65) {
-          rejected++;
-          rejectTally['LOW_SCORE'] = (rejectTally['LOW_SCORE'] || 0) + 1;
+          // We can't know the exact reason from null — tally generically
+          rejectTally['PIPELINE_REJECT'] = (rejectTally['PIPELINE_REJECT'] || 0) + 1;
           return;
         }
 
@@ -3843,12 +3871,10 @@ async function runMarketScan() {
     const bullBias      = scanResults.filter(r=>r.bias==='bullish'||r.bias==='bullish_transition').length;
     const bearBias      = scanResults.filter(r=>r.bias==='bearish'||r.bias==='bearish_transition').length;
 
-    // Build top 5 reject reasons for display
-    const rejectTop = Object.entries(rejectTally).sort((a,b)=>b[1]-a[1]).slice(0,5)
-      .map(([k,v])=>`<span style="color:var(--muted)">${k.replace(/_/g,' ')}: <span style="color:var(--red)">${v}</span></span>`).join(' · ');
+    // Build high/watchlist/type counts for pipeline report
 
     pipeUpdateStep('pipe-s4','✓ ANALYSIS COMPLETE','ok',
-      `<span class="hl">${scanResults.length} coins passed validation</span> · <span class="red">${rejected} rejected by pipeline</span> · <span class="red">${failed} failed fetch</span>`);
+      `<span class="hl">${scanResults.length} coins passed all gates</span> · <span class="red">${rejected} rejected by pipeline</span> · <span class="red">${failed} failed fetch</span>`);
 
     pipeAddStep(5,'◈','DECISION ENGINE OUTPUT','info',
       `<div style="margin-bottom:4px">
@@ -3862,10 +3888,14 @@ async function runMarketScan() {
          · <span class="hl">${new Date().toISOString().slice(11,19)} UTC</span>
        </div>
        <div style="margin-top:5px;padding-top:5px;border-top:1px solid rgba(255,255,255,0.06);font-size:8px;color:var(--muted);letter-spacing:0.06em">
-         TOP REJECT REASONS · ${rejectTop || 'none'}
+         GATE STATS ·
+         <span style="color:var(--red)">${rejected} rejected</span> ·
+         <span style="color:var(--muted)">${failed} fetch fail</span> ·
+         <span style="color:var(--green)">${scanResults.length} passed</span>
+         — pipeline enforced: structure → setup → validate → entry → score
        </div>
        <div style="margin-top:4px;font-size:8px;color:var(--muted);letter-spacing:0.06em">
-         LIQUIDITY QUALITY ·
+         LIQUIDITY BREAKDOWN ·
          <span style="color:var(--green)">${reasonTally.VALID_SETUP||0} VALID SETUP</span> ·
          <span style="color:var(--gold)">${reasonTally.SWEEP_NO_BOS||0} SWEEP/NO BOS</span> ·
          <span style="color:var(--blue)">${reasonTally.INDUCEMENT_ONLY||0} INDUCEMENT</span> ·
