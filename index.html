@@ -2140,11 +2140,12 @@ function detectStructureType(ctx) {
   const hasCHoCH= recentCHOCH_up || recentCHOCH_down;
 
   // Strong directional move = TREND (directional subtype preserved)
-  if (trendingUp && (er > 0.40 || tqi > 0.50) && !isExpanding) {
+  // Threshold: ER > 0.35 OR TQI > 0.45 (was 0.40/0.50 — loosened to catch more real trends)
+  if (trendingUp && (er > 0.35 || tqi > 0.45) && !isExpanding) {
     return { type: 'trend_up', valid: true,
       detail: 'Bullish HH/HL sequence' };
   }
-  if (trendingDown && (er > 0.40 || tqi > 0.50) && !isExpanding) {
+  if (trendingDown && (er > 0.35 || tqi > 0.45) && !isExpanding) {
     return { type: 'trend_down', valid: true,
       detail: 'Bearish LL/LH sequence' };
   }
@@ -2171,12 +2172,12 @@ function detectStructureType(ctx) {
       detail: 'Compression — price coiling, breakout pending' };
   }
 
-  // Mixed signals — low ER + low TQI = no tradeable structure. REJECT.
-  // A choppy market with no trend, no compression, no BOS/CHoCH has zero edge.
-  // Do NOT let this through to setup detection.
-  if (er < 0.25 && tqi < 0.40) {
+  // Mixed signals — only reject truly dead markets (ER < 0.18 AND TQI < 0.30).
+  // Previous threshold (0.25/0.40) was too aggressive — catching valid ranging markets.
+  // Ranging markets with some compression still deserve a chance at the breakout setup.
+  if (er < 0.18 && tqi < 0.30) {
     return { type: 'choppy', valid: false,
-      detail: 'Choppy / indecisive — ER and TQI both below threshold, no edge' };
+      detail: 'Dead market — ER and TQI both critically low, no tradeable edge' };
   }
 
   // Structure unclear — reject
@@ -2304,21 +2305,23 @@ function validateSetup(ctx, structureType, setup) {
   if (trendStrength === 'weak' && setup.type === 'continuation')
     return { valid: false, reason: 'WEAK_TREND_NO_CONTINUATION' };
 
-  // Rule 5: Low volatility — dead market, no edge
-  // ER < 0.12 alone is sufficient (not AND condition — either is enough)
-  if (er < 0.12)
+  // Rule 5: Low volatility — only reject truly dead markets
+  // ER < 0.10 = absolute floor (not 0.12) — loosened to reduce over-filtering
+  if (er < 0.10)
     return { valid: false, reason: 'NO_VOLATILITY' };
-  // Also reject if compression is nonexistent AND momentum is dead
-  if (er < 0.18 && compressionScore < 15)
+  // Dead market: ER < 0.15 AND compression < 10 (not 0.18/15 — was too aggressive)
+  if (er < 0.15 && compressionScore < 10)
     return { valid: false, reason: 'DEAD_MARKET' };
 
   // Rule 6: Price in premium + bullish setup + no pullback → reject
   // Exception: reversal setups are specifically looking at premium
-  if (isBull && inPremium && !hasFreshPullback && setup.type !== 'reversal')
+  // Exception 2: breakout setups — premium in a range is valid (breakout to upside)
+  if (isBull && inPremium && !hasFreshPullback && setup.type !== 'reversal' && setup.type !== 'breakout')
     return { valid: false, reason: 'BULL_IN_PREMIUM_NO_PULLBACK' };
 
   // Rule 7: Price in discount + bearish setup + no pullback → reject
-  if (isBear && inDiscount && !hasFreshPullback && setup.type !== 'reversal')
+  // Exception 2: breakout setups — discount in a range is valid (breakout to downside)
+  if (isBear && inDiscount && !hasFreshPullback && setup.type !== 'reversal' && setup.type !== 'breakout')
     return { valid: false, reason: 'BEAR_IN_DISCOUNT_NO_PULLBACK' };
 
   // Rule 8: Expanding market + late entry + wrong ST direction → reject
@@ -2413,7 +2416,9 @@ function calculateScore(ctx, structureType, setup, entryQuality, validation) {
   liqScore = Math.min(100, liqScore);
 
   // -- Base score --
-  let base = 0.40 * structScore + 0.25 * compressionScore + 0.15 * trendScore + 0.20 * liqScore;
+  // Weights: Structure+SMC 45% | Compression 25% | Trend 25% | Derivatives 5%
+  // Derivatives weight reduced from 20% to 5% — they confirm, never drive, a setup.
+  let base = 0.45 * structScore + 0.25 * compressionScore + 0.25 * trendScore + 0.05 * liqScore;
 
   // Bias alignment multiplier
   const setupIsBull = stTrend === 1;
@@ -2435,6 +2440,7 @@ function calculateScore(ctx, structureType, setup, entryQuality, validation) {
   // Derivatives NEVER create a valid setup. They can only confirm or weaken one.
   // Gate: must have real structural confirmation (BOS/CHoCH event OR confirmed liq setup).
   // NOT just "any SR level nearby" — that fires on almost every coin.
+  // Cap: ±8% of base maximum — derivatives are secondary, never primary.
   let derivImpact = 0;
   const hasRealStructConfirmation = structEvents.length > 0 || liqValidSetup;
   if (hasRealStructConfirmation) {
@@ -2449,8 +2455,8 @@ function calculateScore(ctx, structureType, setup, entryQuality, validation) {
     if (Math.abs(funding) > 0.10) derivAligned++;
     const dt = derivAligned + derivOpposing || 1;
     const dn = (derivAligned - derivOpposing) / dt;
-    // Capped at ±15% of base — derivatives are secondary, never primary
-    derivImpact = dn > 0.3 ? base * 0.15 : dn < -0.3 ? -base * 0.15 : 0;
+    // Capped at ±8% of base — derivatives are secondary, never primary
+    derivImpact = dn > 0.3 ? base * 0.08 : dn < -0.3 ? -base * 0.08 : 0;
   }
 
   return Math.min(100, Math.max(0, Math.round(base + derivImpact)));
@@ -2619,15 +2625,13 @@ function analyzeCoin(candles, derivs) {
   // STEP 5 — Entry quality (EARLY/MID/LATE) with bias-aware position
   const entryQuality = calculateEntryQuality(ctx);
 
-  // STEP 5b — LATE entry enforcement: LATE entries are rejected outright.
-  // This prevents extended/overextended positions from reaching the ranked list.
-  // Rationale: a LATE entry with poor R:R should NEVER appear in results — even
-  // with a 0.5× score penalty it could still clear 65 on a high-scoring setup.
-  // Rejecting here is cleaner and prevents false positives.
-  if (entryQuality.quality === 'LATE') {
-    analyzeCoin._lastRejectReason = 'LATE_ENTRY_REJECTED';
-    return null; // ← HARD STOP. Extended entries are not ranked.
-  }
+  // STEP 5b — LATE entry handling: apply strong score penalty but DO NOT reject.
+  // Rationale: rejecting LATE outright removes too many coins from results (over-filtering).
+  // Instead, the 0.50 multiplier in calculateEntryQuality already halves the score,
+  // which will cause most LATE entries to fall below the score=65 threshold naturally.
+  // Only if a LATE entry somehow scores ≥65 after the 0.5× penalty should it appear —
+  // and in that case the ENTRY tag on the card will show RED "LATE" as a clear warning.
+  // This gives the user information rather than silently dropping every overextended coin.
 
   // STEP 6 — Score. Only reaches here if decision.valid === true AND entry is not LATE.
   //           Derivatives are internally gated on real structure confirmation.
@@ -3386,17 +3390,36 @@ function updateTradeIdeas(data) {
   const { primaryDir, confPips, bullPct, weightedScore, confidenceLabel, primaryLevels:pl, primaryNarr, counterTxt, counterLevels:cl, counterNarr, tradeRejected, tradeDecisionReason } = data;
   const isLong = primaryDir === 'LONG';
   const bearPct = 100-bullPct;
-  const pips = Array.from({length:8},(_,i)=>`<div class="conf-pip${i<confPips?' filled':''}"></div>`).join('');
-  // Use UI namespace for color/label helpers
   const confColor = UI.confidenceColor(weightedScore);
-  const rejectionBanner = tradeRejected
-    ? `<div style="padding:5px 8px;margin-bottom:6px;background:rgba(255,59,48,0.1);border:1px solid rgba(255,59,48,0.3);font-size:8px;color:var(--red);letter-spacing:0.08em">
-        ⛔ DECISION ENGINE: SETUP REJECTED — ${(tradeDecisionReason||'').replace(/_/g,' ')} — Showing levels for reference only
-       </div>`
-    : '';
+
+  // ── HARD RULE: Rejected setups MUST NOT show trade levels ──
+  // Showing entry/SL/TP on a rejected setup creates false confidence.
+  // Display a clear rejection notice instead — no levels, no card.
+  if (tradeRejected) {
+    document.getElementById('scenarios-wrap').innerHTML = `
+      <div style="padding:16px;background:rgba(255,59,48,0.07);border:1px solid rgba(255,59,48,0.25);margin:0 0 10px">
+        <div style="font-family:var(--font-head);font-weight:700;font-size:11px;color:var(--red);letter-spacing:0.14em;margin-bottom:6px">
+          ⛔ SETUP REJECTED — NO TRADE
+        </div>
+        <div style="font-size:9px;color:var(--sub);line-height:1.7;letter-spacing:0.04em">
+          <strong style="color:var(--text)">Reason:</strong> ${(tradeDecisionReason||'INVALID_SETUP').replace(/_/g,' ')}<br>
+          The decision engine has rejected this setup. No entry, SL, or TP will be shown.<br>
+          A rejected setup means the current conditions do not meet minimum confluence requirements.<br><br>
+          <span style="color:var(--muted)">What to do:</span> Wait for a BOS or CHoCH confirmation, or a valid pullback into discount/premium zone before re-evaluating.
+        </div>
+      </div>
+      <div style="padding:10px 0;font-size:8px;color:var(--muted);letter-spacing:0.06em;border-top:1px solid var(--border)">
+        SMC BIAS SCORE &nbsp;·&nbsp;
+        <span style="color:var(--green)">BULL ${bullPct}%</span> vs
+        <span style="color:var(--red)">BEAR ${bearPct}%</span> &nbsp;·&nbsp;
+        <span style="color:var(--muted)">Raw bias shown for reference only — does not constitute a valid setup</span>
+      </div>`;
+    return; // ← STOP. No trade card. No levels. No counter trade.
+  }
+
+  const pips = Array.from({length:8},(_,i)=>`<div class="conf-pip${i<confPips?' filled':''}"></div>`).join('');
   const biasMeter = `
     <div class="bias-meter">
-      ${rejectionBanner}
       <div class="bias-meter-labels">
         <span style="color:var(--green)">BULL ${bullPct}%</span>
         <span style="color:var(--muted);font-size:8px">SMC BIAS SCORE</span>
@@ -3410,14 +3433,14 @@ function updateTradeIdeas(data) {
         Bias: <span style="color:${isLong?'var(--green)':'var(--red)'}">${isLong?'Bullish':'Bearish'}</span>
         &nbsp;·&nbsp;
         Confidence: <span style="color:${confColor}">${weightedScore}% (${confidenceLabel})</span>
-        &nbsp;·&nbsp;Structure 40% · Location 25% · Momentum 20% · Derivatives 15%
+        &nbsp;·&nbsp;Structure 40% · Location 25% · Momentum 30% · Derivatives 5%
       </div>
     </div>`;
   const primaryCard = `
-    <div class="trade-card ${isLong?'long':'short'}" style="${tradeRejected?'opacity:0.65;border-color:rgba(255,59,48,0.4)':''}">
+    <div class="trade-card ${isLong?'long':'short'}">
       <div class="trade-dir ${isLong?'long':'short'}">
         ${isLong?'▲':'▼'} PRIMARY: ${primaryDir}
-        <span class="conviction-badge ${tradeRejected?'low':weightedScore>75?'high':weightedScore>=55?'mid':'low'}">${tradeRejected?'REJECTED':weightedScore>75?'HIGH CONVICTION':weightedScore>=55?'MED CONVICTION':'LOW CONVICTION'}</span>
+        <span class="conviction-badge ${weightedScore>75?'high':weightedScore>=55?'mid':'low'}">${weightedScore>75?'HIGH CONVICTION':weightedScore>=55?'MED CONVICTION':'LOW CONVICTION'}</span>
         <span style="display:flex;align-items:center;gap:4px;margin-left:auto;font-size:8px;color:var(--muted)">CONF <div class="conf-bar">${pips}</div> ${confPips}/8</span>
       </div>
       <div class="trade-levels">
@@ -3513,30 +3536,40 @@ function generateTradeIdeas(candles, stData, swings, fvgs, srLevels, rsi, er, tq
     tradesBias, struct, _tradeEQ.quality, 'RANGE', // RANGE = safe default, no liqData here
     null, struct.events, 0
   );
-  // If hard rejected, override primaryDir conviction but still show (with warning)
+  // If hard rejected, bail early — confidence score is meaningless on a rejected setup
   const tradeRejected = !_tradeDecision.valid;
 
-  // ── WEIGHTED CONFIDENCE SCORE (replaces "100% bullish" static logic) ──
-  // Hierarchy: Structure (40%) > Location (25%) > Momentum (20%) > Derivatives (15%)
+  // ── WEIGHTED CONFIDENCE SCORE ──
+  // Hierarchy: Structure (40%) > Location (25%) > Momentum (30%) > Derivatives (5%)
+  // Derivatives are capped at 5% — they confirm, never drive, a setup.
+  // If rejected: confidence = 0. We do not show misleading high confidence on bad setups.
   const _structWeight  = 0.40;
   const _locationWeight= 0.25;
-  const _momentumWeight= 0.20;
-  const _derivWeight   = 0.15;
+  const _momentumWeight= 0.30; // raised from 0.20 — momentum is more reliable than derivatives
+  const _derivWeight   = 0.05; // reduced from 0.15 — derivatives are confirmation only
 
   const _structConf  = struct.events.length > 0 ? (struct.events[0].dir === (primaryDir==='LONG'?'bull':'bear') ? 1.0 : 0.3) : 0.5;
   const _locationConf= primaryDir==='LONG' ? (inDiscount?1.0:inPremium?0.1:0.5) : (inPremium?1.0:inDiscount?0.1:0.5);
   const _momentumConf= primaryDir==='LONG'
     ? (lastTrend===1 ? (tqi>0.5?1.0:0.65) : 0.2)
     : (lastTrend===-1? (tqi>0.5?1.0:0.65): 0.2);
-  const _derivConf   = primaryDir==='LONG'
-    ? (funding<-0.01?1.0:funding>0.05?0.1:0.5) * (lsRatio<0.85?1.0:lsRatio>1.3?0.2:0.6)
-    : (funding>0.03?1.0:funding<-0.02?0.1:0.5) * (lsRatio>1.3?1.0:lsRatio<0.85?0.2:0.6);
+  // Derivatives: only contribute when structure is confirmed (struct.events > 0)
+  // otherwise they are noise and should add nothing
+  const _hasStructConf = struct.events.length > 0;
+  const _derivConf = _hasStructConf
+    ? (primaryDir==='LONG'
+        ? (funding<-0.01?1.0:funding>0.05?0.1:0.5) * (lsRatio<0.85?1.0:lsRatio>1.3?0.2:0.6)
+        : (funding>0.03?1.0:funding<-0.02?0.1:0.5) * (lsRatio>1.3?1.0:lsRatio<0.85?0.2:0.6))
+    : 0.5; // neutral when no structure — derivatives don't create a setup
 
-  const weightedScore = Math.round(
+  const _rawScore = Math.round(
     (_structConf*_structWeight + _locationConf*_locationWeight + _momentumConf*_momentumWeight + _derivConf*_derivWeight) * 100
   );
+  // HARD RULE: rejected setup → confidence = 0, always.
+  // Showing 84% confidence on a rejected setup is dangerous and misleading.
+  const weightedScore = tradeRejected ? 0 : _rawScore;
   const confidenceLabel = weightedScore > 75 ? 'High' : weightedScore >= 55 ? 'Medium' : 'Low';
-  const confPips = Math.min(8, Math.round(Math.max(bullPct,100-bullPct)/12.5));
+  const confPips = tradeRejected ? 0 : Math.min(8, Math.round(Math.max(bullPct,100-bullPct)/12.5));
 
   // ── INTELLIGENT ENTRY LOGIC (SMC-aware, not current price) ──
   // Long entry: prefer FVG mid below price → else discount boundary → else OB top
@@ -3596,18 +3629,12 @@ function generateTradeIdeas(candles, stData, swings, fvgs, srLevels, rsi, er, tq
   const counterTxt = primaryDir==='LONG'?'SHORT':'LONG';
   const compressionTxt = marketCompression ? ' CAUTION: No structure break detected — possible chop. Wait for BOS/CHoCH before entry.' : '';
 
-  const rejectionPrefix = tradeRejected
-    ? `⛔ DECISION ENGINE REJECTED THIS SETUP — ${(_tradeDecision.reason||'').replace(/_/g,' ')}. Showing for reference only. `
-    : (_tradeDecision.penalty < 1.0)
-      ? `⚠ SETUP PENALISED — ${(_tradeDecision.reason||'').replace(/_/g,' ')}. Proceed with caution. `
-      : '';
-
   const primaryLevels = primaryDir==='LONG'
     ? {entry:longEntry,sl:longSL,tp1:longTP1,tp2:longTP2,rr:longRR}
     : {entry:shortEntry,sl:shortSL,tp1:shortTP1,tp2:shortTP2,rr:shortRR};
   const primaryNarr = primaryDir==='LONG'
-    ? `${rejectionPrefix}Confidence: ${weightedScore}% (${confidenceLabel}) — weighted: Structure(40%) · Location(25%) · Momentum(20%) · Derivatives(15%). Price in ${zoneTxt} — holding in discount after internal shift. ${structTxt}. ${tqiTxt}. RSI ${rsi?rsi.toFixed(1):'—'} — ${rsi<40?'demand holding, high-probability zone.':rsi<55?'room to push higher if demand holds.':'extended — better entry on pullback.'}${compressionTxt} ${fundTxt}. ${lsTxt}. Entry at ${fmtPrice(longEntry)} (${longEntryReason}), SL below swing low ${fmtPrice(longSL)}.`
-    : `${rejectionPrefix}Confidence: ${weightedScore}% (${confidenceLabel}) — weighted: Structure(40%) · Location(25%) · Momentum(20%) · Derivatives(15%). Price in ${zoneTxt} — rejection likely if distribution holds. ${structTxt}. ${tqiTxt}. RSI ${rsi?rsi.toFixed(1):'—'} — ${rsi>65?'extended, distribution likely.':'needs rejection confirmation at resistance.'}${compressionTxt} ${fundTxt}. ${lsTxt}. Entry at ${fmtPrice(shortEntry)} (${shortEntryReason}), SL above swing high ${fmtPrice(shortSL)}.`;
+    ? `Confidence: ${weightedScore}% (${confidenceLabel}) — weighted: Structure(40%) · Location(25%) · Momentum(30%) · Derivatives(5%). Price in ${zoneTxt} — holding in discount after internal shift. ${structTxt}. ${tqiTxt}. RSI ${rsi?rsi.toFixed(1):'—'} — ${rsi<40?'demand holding, high-probability zone.':rsi<55?'room to push higher if demand holds.':'extended — better entry on pullback.'}${compressionTxt} ${fundTxt}. ${lsTxt}. Entry at ${fmtPrice(longEntry)} (${longEntryReason}), SL below swing low ${fmtPrice(longSL)}.`
+    : `Confidence: ${weightedScore}% (${confidenceLabel}) — weighted: Structure(40%) · Location(25%) · Momentum(30%) · Derivatives(5%). Price in ${zoneTxt} — rejection likely if distribution holds. ${structTxt}. ${tqiTxt}. RSI ${rsi?rsi.toFixed(1):'—'} — ${rsi>65?'extended, distribution likely.':'needs rejection confirmation at resistance.'}${compressionTxt} ${fundTxt}. ${lsTxt}. Entry at ${fmtPrice(shortEntry)} (${shortEntryReason}), SL above swing high ${fmtPrice(shortSL)}.`;
   const counterLevels = counterTxt==='LONG'
     ? {entry:longEntry,sl:longSL,tp1:longTP1,tp2:longTP2,rr:longRR}
     : {entry:shortEntry,sl:shortSL,tp1:shortTP1,tp2:shortTP2,rr:shortRR};
@@ -4039,9 +4066,18 @@ function renderHeatmap(results) {
   const wrap = document.getElementById('heatmap-canvas-wrap');
   // Clear old blocks (keep legend)
   Array.from(wrap.querySelectorAll('.heatmap-block')).forEach(b=>b.remove());
+  // Also remove any previous empty state injected into wrap
+  Array.from(wrap.querySelectorAll('.empty-state')).forEach(e=>e.remove());
 
-  if (!results.length) {
-    wrap.innerHTML += '<div class="empty-state" style="height:300px"><span>NO RESULTS FOR THIS FILTER</span></div>';
+  // HARD RULE: Only valid coins (results already filtered by analyzeCoin pipeline).
+  // If nothing passed, show empty state — NEVER render placeholder blocks.
+  if (!results || results.length === 0) {
+    wrap.style.height = '300px';
+    const emptyDiv = document.createElement('div');
+    emptyDiv.className = 'empty-state';
+    emptyDiv.style.cssText = 'height:260px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px';
+    emptyDiv.innerHTML = '<div class="empty-glyph">◈</div><span>NO VALID SETUPS — ALL COINS REJECTED BY PIPELINE</span><span style="font-size:8px;color:var(--muted);letter-spacing:0.08em">Adjust timeframe or wait for market structure to form</span>';
+    wrap.appendChild(emptyDiv);
     return;
   }
 
